@@ -9,6 +9,7 @@ import AppKit
 
 let SEUIL_ALERTE: Double = 80          // % à partir duquel une alerte est envoyée
 let INTERVALLE: TimeInterval = 5 * 60  // rafraîchissement automatique
+let ATTENTE_MAX: TimeInterval = 15 * 60 // délai maximal entre deux essais après une erreur
 let ACCENT = Color(red: 0.85, green: 0.47, blue: 0.34)
 
 // MARK: - Données de l'API
@@ -32,8 +33,10 @@ struct Usage: Decodable {
 
 enum ErreurQuota: Error {
     case pasConnecte, sessionExpiree, serveur(Int), reseau
+    case tropDeRequetes(TimeInterval?)   // 429 : le serveur demande de patienter
     var message: String {
         switch self {
+        case .tropDeRequetes: return "Le serveur limite les requêtes pour l'instant."
         case .pasConnecte:    return "Connexion introuvable. Lance « claude » puis /login dans le Terminal."
         case .sessionExpiree: return "Session expirée. Lance « claude » une fois dans le Terminal."
         case .serveur(let c): return "Erreur du serveur (\(c)). Nouvel essai bientôt."
@@ -61,7 +64,11 @@ func lireToken() throws -> String {
     return token
 }
 
-func recupererUsage() async throws -> Usage {
+func recupererUsage() async throws -> (Usage, Data) {
+    // Pour tester l'affichage d'erreur : CLAUDE_QUOTA_SIMULER=429
+    if ProcessInfo.processInfo.environment["CLAUDE_QUOTA_SIMULER"] == "429" {
+        throw ErreurQuota.tropDeRequetes(nil)
+    }
     let token = try await Task.detached { try lireToken() }.value
     var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
     req.timeoutInterval = 15
@@ -72,8 +79,29 @@ func recupererUsage() async throws -> Usage {
     do { (data, rep) = try await URLSession.shared.data(for: req) } catch { throw ErreurQuota.reseau }
     let code = (rep as? HTTPURLResponse)?.statusCode ?? 0
     if code == 401 || code == 403 { throw ErreurQuota.sessionExpiree }
+    if code == 429 {
+        let attente = (rep as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+        throw ErreurQuota.tropDeRequetes(attente)
+    }
     guard code == 200 else { throw ErreurQuota.serveur(code) }
-    return try JSONDecoder().decode(Usage.self, from: data)
+    return (try JSONDecoder().decode(Usage.self, from: data), data)
+}
+
+// Dernière réponse valide, gardée sur disque pour l'afficher même après une erreur ou un redémarrage
+let CACHE = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("com.chk.claude-quota/usage.json")
+
+func lireCache() -> (Usage, Date)? {
+    guard let data = try? Data(contentsOf: CACHE),
+          let u = try? JSONDecoder().decode(Usage.self, from: data),
+          let date = (try? FileManager.default.attributesOfItem(atPath: CACHE.path))?[.modificationDate] as? Date
+    else { return nil }
+    return (u, date)
+}
+
+func ecrireCache(_ data: Data) {
+    try? FileManager.default.createDirectory(at: CACHE.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: CACHE, options: .atomic)
 }
 
 // MARK: - Dates
@@ -122,32 +150,65 @@ final class Quota: ObservableObject {
     @Published var erreur: String?
     @Published var majLe: Date?
     @Published var chargement = false
+    @Published var prochainEssai: Date?   // renseigné quand on attend après une erreur
     private var alerte5 = false, alerte7 = false
-    private var minuterie: Timer?
+    private var demarre = false
+    private var echecs = 0
+    private var planif: Task<Void, Never>?
 
     var pct5: Double { usage?.five_hour?.utilization ?? 0 }
     var pct7: Double { usage?.seven_day?.utilization ?? 0 }
+    /// Le bouton ↻ est bloqué tant que le serveur nous demande d'attendre
+    var bloque: Bool { chargement || (prochainEssai.map { $0 > Date() } ?? false) && limite }
+    private var limite = false
+
+    init() {
+        if let (u, date) = lireCache() { usage = u; majLe = date }
+    }
 
     func demarrer() {
-        guard minuterie == nil else { return }
+        guard !demarre else { return }
+        demarre = true
         Task { await rafraichir() }
-        minuterie = Timer.scheduledTimer(withTimeInterval: INTERVALLE, repeats: true) { _ in
-            Task { @MainActor in await self.rafraichir() }
+    }
+
+    private func planifier(dans delai: TimeInterval) {
+        planif?.cancel()
+        planif = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delai * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.rafraichir()
         }
     }
 
     func rafraichir() async {
+        guard !chargement else { return }
         chargement = true
         defer { chargement = false }
         do {
-            usage = try await recupererUsage()
+            let (u, data) = try await recupererUsage()
+            usage = u
+            ecrireCache(data)
             erreur = nil
             majLe = Date()
+            echecs = 0
+            limite = false
+            prochainEssai = nil
             verifierAlertes()
-        } catch let e as ErreurQuota {
-            erreur = e.message
+            planifier(dans: INTERVALLE)
         } catch {
-            erreur = "Réponse inattendue du serveur."
+            echecs += 1
+            // Attente croissante : 1, 2, 4, 8 min… plafonnée à 15 min
+            var delai = min(ATTENTE_MAX, 60 * pow(2, Double(echecs - 1)))
+            if case ErreurQuota.tropDeRequetes(let demande) = error {
+                limite = true
+                if let demande { delai = max(delai, min(demande, 3600)) }
+            } else {
+                limite = false
+            }
+            erreur = (error as? ErreurQuota)?.message ?? "Réponse inattendue du serveur."
+            prochainEssai = Date().addingTimeInterval(delai)
+            planifier(dans: delai)
         }
     }
 
@@ -175,11 +236,12 @@ final class Quota: ObservableObject {
 
 struct Anneau: View {
     let pct: Double
+    var vide = false
     var body: some View {
         ZStack {
             Circle().stroke(Color.primary.opacity(0.08), lineWidth: 9)
             Circle()
-                .trim(from: 0, to: min(1, max(0.005, pct / 100)))
+                .trim(from: 0, to: vide ? 0 : min(1, max(0.005, pct / 100)))
                 .stroke(
                     AngularGradient(colors: [couleur(pct).opacity(0.65), couleur(pct)],
                                     center: .center, startAngle: .degrees(0),
@@ -188,7 +250,7 @@ struct Anneau: View {
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.6), value: pct)
             VStack(spacing: -2) {
-                Text("\(Int(pct.rounded()))")
+                Text(vide ? "–" : "\(Int(pct.rounded()))")
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                 Text("%").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -201,6 +263,7 @@ struct Anneau: View {
 struct Carte: View {
     let titre: String
     let pct: Double
+    var vide = false
     let reset: Date?
     let avecJour: Bool
     var body: some View {
@@ -209,7 +272,7 @@ struct Carte: View {
                 .font(.system(size: 10, weight: .semibold))
                 .tracking(0.8)
                 .foregroundStyle(.secondary)
-            Anneau(pct: pct)
+            Anneau(pct: pct, vide: vide)
             VStack(spacing: 2) {
                 if let reset {
                     Text("Reset " + compteARebours(reset))
@@ -299,13 +362,19 @@ struct Panneau: View {
                         .background(Circle().fill(Color.primary.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
-                .help("Actualiser")
+                .disabled(q.bloque)
+                .opacity(q.bloque && !q.chargement ? 0.4 : 1)
+                .help(q.bloque && !q.chargement ? "Le serveur demande de patienter" : "Actualiser")
             }
 
             if let e = q.erreur {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(e).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(e).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                        Text(detailErreur).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -314,9 +383,9 @@ struct Panneau: View {
 
             // Anneaux
             HStack(spacing: 10) {
-                Carte(titre: "Session 5 h", pct: q.pct5,
+                Carte(titre: "Session 5 h", pct: q.pct5, vide: q.usage == nil,
                       reset: lireDate(q.usage?.five_hour?.resets_at), avecJour: false)
-                Carte(titre: "Semaine", pct: q.pct7,
+                Carte(titre: "Semaine", pct: q.pct7, vide: q.usage == nil,
                       reset: lireDate(q.usage?.seven_day?.resets_at), avecJour: true)
             }
 
@@ -334,7 +403,8 @@ struct Panneau: View {
 
             // Pied
             HStack {
-                Text(q.majLe.map { "Mis à jour à " + formatHeure($0, avecJour: false) } ?? "Chargement…")
+                Text(q.majLe.map { "Mis à jour à " + formatHeure($0, avecJour: false) }
+                     ?? (q.erreur == nil ? "Chargement…" : "Pas encore de données"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
                 BoutonPied(titre: "Détails", icone: "arrow.up.right") {
@@ -345,6 +415,14 @@ struct Panneau: View {
         }
         .padding(16)
         .frame(width: 320)
+    }
+
+    var detailErreur: String {
+        var t = q.prochainEssai.map { "Nouvel essai à " + formatHeure($0, avecJour: false) + "." } ?? ""
+        if let m = q.majLe, q.usage != nil {
+            t += " Chiffres de " + formatHeure(m, avecJour: false) + " affichés."
+        }
+        return t.trimmingCharacters(in: .whitespaces)
     }
 
     var resume: String {
