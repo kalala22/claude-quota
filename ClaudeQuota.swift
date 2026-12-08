@@ -7,7 +7,7 @@ import AppKit
 
 // MARK: - Réglages
 
-let SEUIL_ALERTE: Double = 80          // % à partir duquel une alerte est envoyée
+let SEUIL_ALERTE: Double = 80          // seuil d'alerte par défaut (modifiable dans Réglages)
 let INTERVALLE: TimeInterval = 5 * 60  // rafraîchissement automatique
 let ATTENTE_MAX: TimeInterval = 15 * 60 // délai maximal entre deux essais après une erreur
 let ACCENT = Color(red: 0.85, green: 0.47, blue: 0.34)
@@ -142,6 +142,118 @@ func couleur(_ pct: Double) -> Color {
     return ACCENT
 }
 
+// MARK: - Réglages (enregistrés dans les préférences de l'app)
+
+enum Cle {
+    static let seuils = "seuils"            // ex. "50,80,95"
+    static let recharge = "alerteRecharge"  // Bool
+    static let affichage = "affichage"      // session | semaine | deux | reset
+    static let derniereRecharge = "derniereRechargeNotifiee"
+}
+
+let SEUILS_PROPOSES = [50, 70, 80, 90, 95]
+
+func seuilsActifs() -> [Int] {
+    let brut = UserDefaults.standard.string(forKey: Cle.seuils) ?? "\(Int(SEUIL_ALERTE))"
+    return brut.split(separator: ",").compactMap { Int($0) }.sorted()
+}
+
+func alerteRechargeActive() -> Bool {
+    UserDefaults.standard.object(forKey: Cle.recharge) as? Bool ?? true
+}
+
+// Lancement à l'ouverture de session (LaunchAgent écrit par install.sh)
+let LABEL = "com.chk.claude-quota"
+let PLIST_DEMARRAGE = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/LaunchAgents/\(LABEL).plist")
+
+func demarrageActif() -> Bool { FileManager.default.fileExists(atPath: PLIST_DEMARRAGE.path) }
+
+func reglerDemarrage(_ actif: Bool) {
+    if actif {
+        guard let exe = Bundle.main.executablePath else { return }
+        let contenu: [String: Any] = [
+            "Label": LABEL,
+            "ProgramArguments": [exe],
+            "RunAtLoad": true,
+            "ProcessType": "Interactive",
+        ]
+        if let data = try? PropertyListSerialization.data(fromPropertyList: contenu, format: .xml, options: 0) {
+            try? FileManager.default.createDirectory(at: PLIST_DEMARRAGE.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            try? data.write(to: PLIST_DEMARRAGE, options: .atomic)
+        }
+    } else {
+        try? FileManager.default.removeItem(at: PLIST_DEMARRAGE)
+    }
+}
+
+// MARK: - Historique (pour estimer le rythme)
+
+struct Echantillon: Codable {
+    let date: Date
+    let pct5: Double
+    let pct7: Double
+}
+
+let HISTORIQUE = CACHE.deletingLastPathComponent().appendingPathComponent("historique.json")
+
+func lireHistorique() -> [Echantillon] {
+    guard let data = try? Data(contentsOf: HISTORIQUE) else { return [] }
+    return (try? JSONDecoder().decode([Echantillon].self, from: data)) ?? []
+}
+
+func ecrireHistorique(_ h: [Echantillon]) {
+    if let data = try? JSONEncoder().encode(h) { try? data.write(to: HISTORIQUE, options: .atomic) }
+}
+
+// MARK: - Prévision
+
+struct Prevision {
+    let texte: String
+    let icone: String
+    let teinte: Color
+}
+
+let VERT = Color(red: 0.30, green: 0.69, blue: 0.45)
+let ORANGE = Color(red: 0.93, green: 0.62, blue: 0.22)
+let ROUGE = Color(red: 0.86, green: 0.27, blue: 0.27)
+
+/// Estime où en sera l'usage au moment du reset, au rythme actuel.
+/// - recents : échantillons récents de la même fenêtre (utilisés en priorité s'ils couvrent ≥ 20 min)
+func prevoir(pct: Double, reset: Date?, duree: TimeInterval, recents: [(Date, Double)],
+             avecJour: Bool, maintenant: Date = Date()) -> Prevision? {
+    guard let reset, reset > maintenant else { return nil }
+    if pct >= 100 {
+        return Prevision(texte: "Limite atteinte. Recharge " + compteARebours(reset, maintenant: maintenant) + ".",
+                         icone: "xmark.octagon.fill", teinte: ROUGE)
+    }
+    let debut = reset.addingTimeInterval(-duree)
+    let ecoule = maintenant.timeIntervalSince(debut)
+    guard ecoule > 10 * 60 else { return nil }   // trop tôt pour estimer
+
+    // Rythme en % par seconde
+    var rythme = pct / ecoule
+    if let premier = recents.first, let dernier = recents.last,
+       dernier.0.timeIntervalSince(premier.0) >= 20 * 60, dernier.1 >= premier.1 {
+        rythme = (dernier.1 - premier.1) / dernier.0.timeIntervalSince(premier.0)
+    }
+
+    let restant = reset.timeIntervalSince(maintenant)
+    let projete = pct + rythme * restant
+    if rythme <= 0 || projete < 100 {
+        let fin = Int(min(99, projete).rounded())
+        return Prevision(texte: "Tu tiendras jusqu'au reset (≈ \(fin) % à la fin).",
+                         icone: "checkmark.circle.fill", teinte: VERT)
+    }
+    let t100 = maintenant.addingTimeInterval((100 - pct) / rythme)
+    let proche = t100.timeIntervalSince(maintenant) < 3600
+    return Prevision(texte: "À ce rythme : 100 % vers " + formatHeure(t100, avecJour: avecJour && !memeJour(t100, maintenant)) + ".",
+                     icone: "exclamationmark.triangle.fill", teinte: proche ? ROUGE : ORANGE)
+}
+
+func memeJour(_ a: Date, _ b: Date) -> Bool { Calendar.current.isDate(a, inSameDayAs: b) }
+
 // MARK: - État
 
 @MainActor
@@ -151,31 +263,49 @@ final class Quota: ObservableObject {
     @Published var majLe: Date?
     @Published var chargement = false
     @Published var prochainEssai: Date?   // renseigné quand on attend après une erreur
-    private var alerte5 = false, alerte7 = false
+    @Published var maintenant = Date()    // avance chaque minute (comptes à rebours)
+    private var historique: [Echantillon] = []
+    private var deja5: Set<Int> = [], deja7: Set<Int> = []
     private var demarre = false
     private var echecs = 0
+    private var limite = false
     private var planif: Task<Void, Never>?
+    private var horloge: Timer?
 
     var pct5: Double { usage?.five_hour?.utilization ?? 0 }
     var pct7: Double { usage?.seven_day?.utilization ?? 0 }
+    var reset5: Date? { lireDate(usage?.five_hour?.resets_at) }
+    var reset7: Date? { lireDate(usage?.seven_day?.resets_at) }
     /// Le bouton ↻ est bloqué tant que le serveur nous demande d'attendre
-    var bloque: Bool { chargement || (prochainEssai.map { $0 > Date() } ?? false) && limite }
-    private var limite = false
+    var bloque: Bool { chargement || (limite && (prochainEssai.map { $0 > Date() } ?? false)) }
+
+    var prevision5: Prevision? {
+        let debut = max(Date().addingTimeInterval(-90 * 60), (reset5 ?? .distantPast).addingTimeInterval(-5 * 3600))
+        let recents = historique.filter { $0.date >= debut }.map { ($0.date, $0.pct5) }
+        return prevoir(pct: pct5, reset: reset5, duree: 5 * 3600, recents: recents, avecJour: false, maintenant: maintenant)
+    }
+    var prevision7: Prevision? {
+        prevoir(pct: pct7, reset: reset7, duree: 7 * 86400, recents: [], avecJour: true, maintenant: maintenant)
+    }
 
     init() {
         if let (u, date) = lireCache() { usage = u; majLe = date }
+        historique = lireHistorique()
     }
 
     func demarrer() {
         guard !demarre else { return }
         demarre = true
+        horloge = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            Task { @MainActor in self.maintenant = Date() }
+        }
         Task { await rafraichir() }
     }
 
     private func planifier(dans delai: TimeInterval) {
         planif?.cancel()
         planif = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delai * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(max(1, delai) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await self?.rafraichir()
         }
@@ -187,15 +317,23 @@ final class Quota: ObservableObject {
         defer { chargement = false }
         do {
             let (u, data) = try await recupererUsage()
+            let ancien = usage
             usage = u
             ecrireCache(data)
             erreur = nil
             majLe = Date()
+            maintenant = Date()
             echecs = 0
             limite = false
             prochainEssai = nil
-            verifierAlertes()
-            planifier(dans: INTERVALLE)
+            enregistrer()
+            verifierRecharge(ancien: ancien)
+            verifierSeuils(pct: pct5, deja: &deja5, nom: "Session 5 h")
+            verifierSeuils(pct: pct7, deja: &deja7, nom: "Semaine")
+            // Prochain passage : dans 5 min, ou juste après le reset de la session s'il arrive avant
+            var delai = INTERVALLE
+            if let r = reset5, r > Date() { delai = min(delai, r.timeIntervalSinceNow + 20) }
+            planifier(dans: delai)
         } catch {
             echecs += 1
             // Attente croissante : 1, 2, 4, 8 min… plafonnée à 15 min
@@ -212,19 +350,46 @@ final class Quota: ObservableObject {
         }
     }
 
-    private func verifierAlertes() {
-        if pct5 >= SEUIL_ALERTE, !alerte5 {
-            alerte5 = true
-            notifier("Session 5 h : \(Int(pct5.rounded())) % utilisés")
-        } else if pct5 < SEUIL_ALERTE { alerte5 = false }
-        if pct7 >= SEUIL_ALERTE, !alerte7 {
-            alerte7 = true
-            notifier("Semaine : \(Int(pct7.rounded())) % utilisés")
-        } else if pct7 < SEUIL_ALERTE { alerte7 = false }
+    private func enregistrer() {
+        historique.append(Echantillon(date: Date(), pct5: pct5, pct7: pct7))
+        let limiteAge = Date().addingTimeInterval(-8 * 86400)
+        historique.removeAll { $0.date < limiteAge }
+        ecrireHistorique(historique)
     }
 
-    private func notifier(_ texte: String) {
-        let script = "display notification \"\(texte)\" with title \"⚠️ Quota Claude presque atteint\" sound name \"Sosumi\""
+    /// Prévient une fois chaque fois qu'un seuil est franchi ; le seuil se réarme quand on repasse dessous.
+    private func verifierSeuils(pct: Double, deja: inout Set<Int>, nom: String) {
+        deja = deja.filter { Double($0) <= pct }
+        let franchis = seuilsActifs().filter { Double($0) <= pct && !deja.contains($0) }
+        if !franchis.isEmpty {
+            let titre = pct >= 80 ? "⚠️ Quota Claude presque atteint" : "Quota Claude"
+            notifier(titre: titre, texte: "\(nom) : \(Int(pct.rounded())) % utilisés", son: "Sosumi")
+        }
+        deja.formUnion(franchis)
+    }
+
+    /// Prévient quand la session 5 h repart à zéro, si on avait franchi un seuil avant.
+    private func verifierRecharge(ancien: Usage?) {
+        guard alerteRechargeActive(),
+              let ancienReset = lireDate(ancien?.five_hour?.resets_at),
+              let ancienPct = ancien?.five_hour?.utilization,
+              Date() >= ancienReset,
+              Date().timeIntervalSince(ancienReset) < 3600,              // pas pour une vieille recharge
+              ancienPct >= Double(seuilsActifs().first ?? 50),
+              pct5 < ancienPct
+        else { return }
+        let cle = ancien?.five_hour?.resets_at ?? ""
+        guard UserDefaults.standard.string(forKey: Cle.derniereRecharge) != cle else { return }
+        UserDefaults.standard.set(cle, forKey: Cle.derniereRecharge)
+        notifier(titre: "🔋 Session Claude rechargée",
+                 texte: "Ta session 5 h est de nouveau disponible. Tu peux reprendre !", son: "Glass")
+    }
+
+    private func notifier(titre: String, texte: String, son: String) {
+        func echapper(_ s: String) -> String {
+            s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        let script = "display notification \"\(echapper(texte))\" with title \"\(echapper(titre))\" sound name \"\(son)\""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", script]
@@ -266,6 +431,7 @@ struct Carte: View {
     var vide = false
     let reset: Date?
     let avecJour: Bool
+    let maintenant: Date
     var body: some View {
         VStack(spacing: 10) {
             Text(titre.uppercased())
@@ -275,7 +441,7 @@ struct Carte: View {
             Anneau(pct: pct, vide: vide)
             VStack(spacing: 2) {
                 if let reset {
-                    Text("Reset " + compteARebours(reset))
+                    Text("Reset " + compteARebours(reset, maintenant: maintenant))
                         .font(.system(size: 11.5, weight: .medium))
                     Text(formatHeure(reset, avecJour: avecJour))
                         .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -287,6 +453,19 @@ struct Carte: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)
         .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.045)))
+    }
+}
+
+struct LignePrevision: View {
+    let nom: String
+    let p: Prevision
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: p.icone).font(.system(size: 11)).foregroundStyle(p.teinte)
+            (Text(nom + " · ").fontWeight(.semibold) + Text(p.texte))
+                .font(.system(size: 12))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -334,87 +513,248 @@ struct BoutonPied: View {
     }
 }
 
+struct BoutonRond: View {
+    let icone: String
+    var tourne = false
+    var aide = ""
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icone)
+                .font(.system(size: 12, weight: .semibold))
+                .rotationEffect(.degrees(tourne ? 360 : 0))
+                .animation(tourne ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default,
+                           value: tourne)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Color.primary.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+        .help(aide)
+    }
+}
+
+func titreSection(_ t: String) -> some View {
+    Text(t.uppercased())
+        .font(.system(size: 10, weight: .semibold)).tracking(0.8)
+        .foregroundStyle(.secondary)
+}
+
+// Interrupteur dessiné à la main (même rendu partout)
+struct Interrupteur: View {
+    @Binding var actif: Bool
+    var body: some View {
+        ZStack(alignment: actif ? .trailing : .leading) {
+            Capsule().fill(actif ? ACCENT : Color.primary.opacity(0.15))
+            Circle().fill(.white).shadow(color: .black.opacity(0.15), radius: 1, y: 0.5).padding(2)
+        }
+        .frame(width: 32, height: 18)
+        .animation(.easeOut(duration: 0.15), value: actif)
+        .onTapGesture { actif.toggle() }
+    }
+}
+
+struct LigneReglage<Controle: View>: View {
+    let titre: String
+    let detail: String
+    @ViewBuilder let controle: Controle
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(titre).font(.system(size: 12.5, weight: .medium))
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            controle
+        }
+    }
+}
+
+struct Pastille: View {
+    let texte: String
+    let choisi: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(texte)
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(choisi ? Color.white : Color.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 7).fill(choisi ? ACCENT : Color.primary.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct VueReglages: View {
+    @AppStorage(Cle.seuils) private var seuils = "\(Int(SEUIL_ALERTE))"
+    @AppStorage(Cle.recharge) private var recharge = true
+    @AppStorage(Cle.affichage) private var affichage = "session"
+    @State private var demarrage = demarrageActif()
+
+    private var choisis: Set<Int> { Set(seuils.split(separator: ",").compactMap { Int($0) }) }
+
+    private func basculer(_ s: Int) {
+        var c = choisis
+        if c.contains(s) { c.remove(s) } else { c.insert(s) }
+        seuils = c.sorted().map(String.init).joined(separator: ",")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                titreSection("Alertes")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Seuils").font(.system(size: 12.5, weight: .medium))
+                    Text("Une notification quand la session ou la semaine franchit un seuil.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(SEUILS_PROPOSES, id: \.self) { s in
+                            Pastille(texte: "\(s) %", choisi: choisis.contains(s)) { basculer(s) }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                LigneReglage(titre: "Session rechargée",
+                             detail: "Prévient quand la session repart à zéro, si tu avais franchi un seuil.") {
+                    Interrupteur(actif: $recharge)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                titreSection("Barre des menus")
+                HStack(spacing: 6) {
+                    Pastille(texte: "Session", choisi: affichage == "session") { affichage = "session" }
+                    Pastille(texte: "Semaine", choisi: affichage == "semaine") { affichage = "semaine" }
+                    Pastille(texte: "Les deux", choisi: affichage == "deux") { affichage = "deux" }
+                    Pastille(texte: "Reset", choisi: affichage == "reset") { affichage = "reset" }
+                }
+                Text(exempleAffichage).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                titreSection("Démarrage")
+                LigneReglage(titre: "Lancer à l'ouverture de session",
+                             detail: "Claude Quota démarre tout seul quand tu allumes ton Mac.") {
+                    Interrupteur(actif: Binding(get: { demarrage },
+                                                set: { demarrage = $0; reglerDemarrage($0) }))
+                }
+            }
+        }
+    }
+
+    var exempleAffichage: String {
+        switch affichage {
+        case "semaine": return "Affiche le % de la semaine."
+        case "deux":    return "Affiche session · semaine, par exemple « 12 · 5 % »."
+        case "reset":   return "Affiche le temps avant le reset de la session."
+        default:        return "Affiche le % de la session 5 h."
+        }
+    }
+}
+
+enum Page { case quota, reglages }
+
 struct Panneau: View {
     @ObservedObject var q: Quota
-    var instantane = false
+    @State var page: Page = .quota
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // En-tête
-            HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7).fill(ACCENT)
-                    Image(systemName: "sparkle").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
-                }
-                .frame(width: 26, height: 26)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Quota Claude").font(.system(size: 14, weight: .semibold))
-                    Text(resume).font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button { Task { await q.rafraichir() } } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .rotationEffect(.degrees(q.chargement ? 360 : 0))
-                        .animation(q.chargement ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default,
-                                   value: q.chargement)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.primary.opacity(0.06)))
-                }
-                .buttonStyle(.plain)
-                .disabled(q.bloque)
-                .opacity(q.bloque && !q.chargement ? 0.4 : 1)
-                .help(q.bloque && !q.chargement ? "Le serveur demande de patienter" : "Actualiser")
+            entete
+            if page == .reglages {
+                VueReglages()
+            } else {
+                contenuQuota
             }
-
-            if let e = q.erreur {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(e).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-                        Text(detailErreur).font(.system(size: 11)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.1)))
-            }
-
-            // Anneaux
-            HStack(spacing: 10) {
-                Carte(titre: "Session 5 h", pct: q.pct5, vide: q.usage == nil,
-                      reset: lireDate(q.usage?.five_hour?.resets_at), avecJour: false)
-                Carte(titre: "Semaine", pct: q.pct7, vide: q.usage == nil,
-                      reset: lireDate(q.usage?.seven_day?.resets_at), avecJour: true)
-            }
-
-            // Répartition
-            if let lignes = q.usage?.seven_day_breakdown?.rows, !lignes.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("RÉPARTITION DE LA SEMAINE")
-                        .font(.system(size: 10, weight: .semibold)).tracking(0.8)
-                        .foregroundStyle(.secondary)
-                    ForEach(lignes) { BarreUsage(ligne: $0) }
-                }
-            }
-
             Divider()
-
-            // Pied
-            HStack {
-                Text(q.majLe.map { "Mis à jour à " + formatHeure($0, avecJour: false) }
-                     ?? (q.erreur == nil ? "Chargement…" : "Pas encore de données"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
-                BoutonPied(titre: "Détails", icone: "arrow.up.right") {
-                    NSWorkspace.shared.open(URL(string: "https://claude.ai/settings/usage")!)
-                }
-                BoutonPied(titre: "Quitter", icone: "power") { NSApp.terminate(nil) }
-            }
+            pied
         }
         .padding(16)
         .frame(width: 320)
+    }
+
+    var entete: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7).fill(ACCENT)
+                Image(systemName: "sparkle").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+            }
+            .frame(width: 26, height: 26)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(page == .reglages ? "Réglages" : "Quota Claude").font(.system(size: 14, weight: .semibold))
+                Text(page == .reglages ? "Claude Quota" : resume).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if page == .quota {
+                BoutonRond(icone: "arrow.clockwise", tourne: q.chargement,
+                           aide: q.bloque && !q.chargement ? "Le serveur demande de patienter" : "Actualiser") {
+                    Task { await q.rafraichir() }
+                }
+                .disabled(q.bloque)
+                .opacity(q.bloque && !q.chargement ? 0.4 : 1)
+            }
+            BoutonRond(icone: page == .reglages ? "xmark" : "gearshape",
+                       aide: page == .reglages ? "Fermer les réglages" : "Réglages") {
+                page = page == .reglages ? .quota : .reglages
+            }
+        }
+    }
+
+    @ViewBuilder var contenuQuota: some View {
+        if let e = q.erreur {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(e).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                    Text(detailErreur).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.1)))
+        }
+
+        // Anneaux
+        HStack(spacing: 10) {
+            Carte(titre: "Session 5 h", pct: q.pct5, vide: q.usage == nil,
+                  reset: q.reset5, avecJour: false, maintenant: q.maintenant)
+            Carte(titre: "Semaine", pct: q.pct7, vide: q.usage == nil,
+                  reset: q.reset7, avecJour: true, maintenant: q.maintenant)
+        }
+
+        // Prévision
+        if q.prevision5 != nil || q.prevision7 != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                titreSection("Prévision")
+                if let p = q.prevision5 { LignePrevision(nom: "Session", p: p) }
+                if let p = q.prevision7 { LignePrevision(nom: "Semaine", p: p) }
+            }
+        }
+
+        // Répartition
+        if let lignes = q.usage?.seven_day_breakdown?.rows, !lignes.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                titreSection("Répartition de la semaine")
+                ForEach(lignes) { BarreUsage(ligne: $0) }
+            }
+        }
+    }
+
+    var pied: some View {
+        HStack {
+            Text(q.majLe.map { "Mis à jour à " + formatHeure($0, avecJour: false) }
+                 ?? (q.erreur == nil ? "Chargement…" : "Pas encore de données"))
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+            Spacer()
+            BoutonPied(titre: "Détails", icone: "arrow.up.right") {
+                NSWorkspace.shared.open(URL(string: "https://claude.ai/settings/usage")!)
+            }
+            BoutonPied(titre: "Quitter", icone: "power") { NSApp.terminate(nil) }
+        }
     }
 
     var detailErreur: String {
@@ -434,13 +774,32 @@ struct Panneau: View {
 
 struct Etiquette: View {
     @ObservedObject var q: Quota
+    @AppStorage(Cle.affichage) private var affichage = "session"
+
     var body: some View {
-        let pct = q.pct5
         HStack(spacing: 3) {
-            Image(systemName: q.usage == nil ? "gauge.with.dots.needle.0percent"
-                  : max(pct, q.pct7) >= SEUIL_ALERTE ? "exclamationmark.triangle.fill"
-                  : "gauge.with.dots.needle.33percent")
-            Text(q.usage == nil ? "–" : "\(Int(pct.rounded())) %").monospacedDigit()
+            Image(systemName: icone)
+            Text(texte).monospacedDigit()
+        }
+    }
+
+    var icone: String {
+        if q.usage == nil { return "gauge.with.dots.needle.0percent" }
+        if max(q.pct5, q.pct7) >= 80 { return "exclamationmark.triangle.fill" }
+        if affichage == "reset" { return "timer" }
+        return "gauge.with.dots.needle.33percent"
+    }
+
+    var texte: String {
+        guard q.usage != nil else { return "–" }
+        let p5 = Int(q.pct5.rounded()), p7 = Int(q.pct7.rounded())
+        switch affichage {
+        case "semaine": return "\(p7) %"
+        case "deux":    return "\(p5) · \(p7) %"
+        case "reset":
+            guard let r = q.reset5, r > q.maintenant else { return "\(p5) %" }
+            return compteARebours(r, maintenant: q.maintenant).replacingOccurrences(of: "dans ", with: "")
+        default:        return "\(p5) %"
         }
     }
 }
@@ -452,14 +811,15 @@ struct ClaudeQuotaApp: App {
     @StateObject private var q = Quota()
 
     init() {
-        // Mode test : ClaudeQuota --snapshot fichier.png  → rend le panneau en image et quitte
+        // Mode test : ClaudeQuota --snapshot fichier.png [--dark] [--reglages] [--cache]
+        //   rend le panneau en image puis quitte. --cache : sans appel réseau (dernières données).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let chemin = args[i + 1]
             Task { @MainActor in
                 let q = Quota()
-                await q.rafraichir()
-                let vue = Panneau(q: q, instantane: true)
+                if !args.contains("--cache") { await q.rafraichir() }
+                let vue = Panneau(q: q, page: args.contains("--reglages") ? .reglages : .quota)
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.colorScheme, args.contains("--dark") ? .dark : .light)
                 let r = ImageRenderer(content: vue)

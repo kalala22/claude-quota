@@ -2,13 +2,26 @@
 
 Une petite app dans la **barre des menus** qui montre ton usage Claude en permanence.
 
-- En haut de l'écran : le % de ta **session 5 h**
+- En haut de l'écran : le % de ta **session 5 h** (ou la semaine, les deux, ou le temps avant reset)
 - Un clic ouvre un panneau avec :
   - deux anneaux de progression : **session 5 h** et **semaine**
   - le compte à rebours et l'heure de chaque **reset**
+  - une **prévision** : « Tu tiendras jusqu'au reset » ou « À ce rythme : 100 % vers 17h20 »
   - la **répartition de la semaine** par usage (Claude Code, Chats, Cowork…)
-- Actualisation automatique toutes les 5 min (ou bouton ↻)
-- Notification sonore d'alerte dès **80 %** (réglable en haut de `ClaudeQuota.swift`)
+- Actualisation automatique toutes les 5 min (ou bouton ↻), et juste après chaque reset
+- Notifications :
+  - quand la session ou la semaine franchit un **seuil** (80 % par défaut)
+  - quand ta **session est rechargée**, si tu avais franchi un seuil
+
+## Réglages
+Bouton ⚙︎ dans le panneau :
+- **Seuils d'alerte** : 50, 70, 80, 90, 95 % (plusieurs au choix, ou aucun)
+- **Session rechargée** : activer / désactiver l'alerte
+- **Barre des menus** : Session, Semaine, Les deux, ou Reset
+- **Lancer à l'ouverture de session** : activer / désactiver
+
+Les notifications passent par l'**Éditeur de script** : autorise-le dans
+Réglages Système → Notifications si tu ne les vois pas.
 
 ## Prérequis
 - macOS 13 ou plus récent
